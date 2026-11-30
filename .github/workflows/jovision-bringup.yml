@@ -112,6 +112,29 @@ jobs:
           chmod 755 "$D/general/overlay/init" "$D/general/overlay/usr/bin/jovision-"* "$D/general/overlay/usr/share/openipc/customizer.sh"
           # Apply device overlay like builder.sh; invoke build target only, NOT generic repack/install.
           cp -a "$D/." openipc/
+          # Buildroot runs rootfs_script.sh AFTER copying general/overlay.
+          # Keep a separate, immutable copy of our board files and restore them
+          # only after the upstream post-build script has finished successfully.
+          cp -a "$D/general/overlay" openipc/general/jovision-final-overlay
+          mv openipc/general/scripts/rootfs_script.sh openipc/general/scripts/rootfs_script.upstream.sh
+          cat > openipc/general/scripts/rootfs_script.sh <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          here=$(cd -- "$(dirname -- "$0")" && pwd)
+          "$here/rootfs_script.upstream.sh" "$@"
+          target=${1:?missing Buildroot target directory}
+          test -d "$target/etc"
+          src="$here/../jovision-final-overlay"
+          for f in init etc/inittab etc/fw_env.config usr/share/openipc/customizer.sh usr/bin/jovision-wifi-probe usr/bin/jovision-isp-probe; do
+              test -f "$src/$f"
+              rm -f -- "$target/$f"
+              install -D -m "$(stat -c %a "$src/$f")" "$src/$f" "$target/$f"
+              cmp "$src/$f" "$target/$f"
+          done
+          mkdir -p "$target/overlay" "$target/mnt" "$target/proc" "$target/sys" "$target/dev"
+          echo 'Jovision final overlay installed and verified after upstream post-build'
+          SH
+          chmod 755 openipc/general/scripts/rootfs_script.sh
           # Ensure BusyBox devmem exists in the chosen configuration.
           P=openipc/general/package/busybox/busybox.config
           if test ! -f "$P"; then P=$(find openipc -path '*/busybox/busybox.config' -print -quit); fi
@@ -141,6 +164,7 @@ jobs:
           grep -q 'jovision-wifi-probe' deliverables/rootfs-files.txt
           grep -q 'jovision-isp-probe' deliverables/rootfs-files.txt
           unsquashfs -cat "$I/rootfs.squashfs" init > deliverables/init.actual
+          diff -u "devices/$BOARD/general/overlay/init" deliverables/init.actual > deliverables/init.diff || true
           cmp deliverables/init.actual "devices/$BOARD/general/overlay/init"
           unsquashfs -cat "$I/rootfs.squashfs" etc/inittab > deliverables/inittab.actual
           cmp deliverables/inittab.actual "devices/$BOARD/general/overlay/etc/inittab"
@@ -149,16 +173,32 @@ jobs:
           K=$(find openipc/output/build -path '*/linux-*/.config' -print -quit)
           test -s "$K"
           cp "$K" deliverables/kernel.config
-          grep -q '^CONFIG_CMDLINE=""$' deliverables/kernel.config
+          if grep -Eq '^CONFIG_CMDLINE=".+"$|^CONFIG_CMDLINE_(EXTEND|FORCE)=y$' deliverables/kernel.config; then
+            echo "Unexpected built-in kernel command line"; exit 1
+          fi
           grep -q '^CONFIG_CFG80211=y$' deliverables/kernel.config
           git -C openipc rev-parse HEAD > deliverables/firmware-commit.txt
           cp -a "devices/$BOARD" deliverables/device-profile
           (cd deliverables && sha256sum kernel.uImage rootfs.squashfs > SHA256SUMS)
           printf '%s\n' 'NOT a flashable image. FIT packaging and physical board checks still required.' > deliverables/READ-ME.txt
+          touch deliverables/AUDIT-PASSED
       - name: Upload credential-free components
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: jovision-cv610-bringup
           path: deliverables/
           if-no-files-found: error
+          retention-days: 7
+      - name: Preserve failed-audit binaries for offline diagnosis
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jovision-cv610-FAILED-unvalidated
+          path: |
+            deliverables/
+            openipc/output/images/uImage
+            openipc/output/images/rootfs.squashfs
+            openipc/output/build/linux-*/.config
+          if-no-files-found: ignore
           retention-days: 7
