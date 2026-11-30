@@ -1,0 +1,164 @@
+name: Jovision CV610 bring-up
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      BOARD: hi3516cv6xx_lite_jovision-k500shs
+      FW_REV: 4d087525cc56acd61fdd833a4fa5e20ec360a2fc
+      BR2_DL_DIR: /tmp/builder-dl
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bc bison flex build-essential cpio rsync unzip wget libncurses-dev libssl-dev lzop squashfs-tools device-tree-compiler u-boot-tools tree
+      - name: Prepare pinned firmware and device profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone https://github.com/wecsogarmoryllc-lgtm/CV610-SC450AI.git openipc
+          git -C openipc checkout "$FW_REV"
+          git -C openipc rev-parse HEAD
+          D="devices/$BOARD"
+          B=br-ext-chip-hisilicon
+          mkdir -p "$D/$B/configs" "$D/$B/board/hi3516cv6xx" "$D/general/overlay/etc" "$D/general/overlay/usr/share/openipc" "$D/general/overlay/usr/bin" "$D/general/scripts/excludes"
+          cp "openipc/$B/configs/hi3516cv6xx_lite_defconfig" "$D/$B/configs/${BOARD}_defconfig"
+          cp "openipc/$B/board/hi3516cv6xx/hi3516cv6xx.generic.config" "$D/$B/board/hi3516cv6xx/"
+          cp "openipc/general/scripts/excludes/hi3516cv6xx_lite.list" "$D/general/scripts/excludes/" 2>/dev/null || touch "$D/general/scripts/excludes/hi3516cv6xx_lite.list"
+          python3 - <<'PY'
+          import os, pathlib, re
+          d=pathlib.Path('devices')/os.environ['BOARD']/'br-ext-chip-hisilicon'
+          p=d/'configs'/(os.environ['BOARD']+'_defconfig')
+          s=p.read_text()
+          settings={'BR2_OPENIPC_FLASH_SIZE':'"16"','BR2_OPENIPC_NOR_KERNEL_READ_SIZE':'0x420000','BR2_OPENIPC_NOR_FIRMWARE_OFFSET':'0xC0000','BR2_PACKAGE_ATBM_WIFI':'y','BR2_PACKAGE_ATBM_WIFI_MODEL_6132':'y','BR2_PACKAGE_ATBM_WIFI_INTERFACE_USB':'y','BR2_PACKAGE_WPA_SUPPLICANT':'y','BR2_PACKAGE_WPA_SUPPLICANT_NL80211':'y','BR2_PACKAGE_WPA_SUPPLICANT_CLI':'y','BR2_PACKAGE_WIRELESS_TOOLS':'y'}
+          for k,v in settings.items():
+              s=re.sub(r'^'+k+r'=.*\n|^# '+k+r' is not set\n','',s,flags=re.M)
+              s+='\n'+k+'='+v+'\n'
+          p.write_text(s)
+          p=d/'board/hi3516cv6xx/hi3516cv6xx.generic.config'
+          s=p.read_text()
+          settings={'CONFIG_CMDLINE':'""','CONFIG_WIRELESS':'y','CONFIG_CFG80211':'y','CONFIG_MAC80211':'y','CONFIG_CFG80211_WEXT':'y','CONFIG_RFKILL':'y','CONFIG_FW_LOADER':'y','CONFIG_WLAN':'y','CONFIG_DEVMEM':'y'}
+          for k,v in settings.items():
+              s=re.sub(r'^'+k+r'=.*\n|^# '+k+r' is not set\n','',s,flags=re.M)
+              s+='\n'+k+'='+v+'\n'
+          s=re.sub(r'^CONFIG_CMDLINE_(EXTEND|FORCE)=y\n','',s,flags=re.M)
+          p.write_text(s)
+          PY
+          # Factory dump CRC verifies one 256 KiB environment at flash 0x80000.
+          printf '/dev/mtd1 0x0 0x40000 0x10000\n' > "$D/general/overlay/etc/fw_env.config"
+          # Deliberately do not modify the factory environment on first boot.
+          printf '#!/bin/sh\nexit 0\n' > "$D/general/overlay/usr/share/openipc/customizer.sh"
+          cat > "$D/general/overlay/init" <<'SH'
+          #!/bin/sh
+          # Diagnostic boot: writable RAM overlay only, never JFFS2/flash erase.
+          export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+          mount -t proc proc /proc
+          mount -t sysfs sysfs /sys
+          mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+          mount -t tmpfs -o size=8m tmpfs /overlay || exec /bin/sh
+          mkdir -p /overlay/root /overlay/work
+          mount -t overlay overlay -o lowerdir=/,upperdir=/overlay/root,workdir=/overlay/work /mnt || exec /bin/sh
+          cd /mnt
+          mkdir -p rom
+          pivot_root . rom || exec /bin/sh
+          cd /
+          for p in proc sys dev overlay; do mount -o move /rom/$p /$p || true; done
+          exec /sbin/init
+          SH
+          cat > "$D/general/overlay/etc/inittab" <<'SH'
+          ::sysinit:/bin/mkdir -p /run /var/run /tmp /dev/pts
+          ::sysinit:/bin/mount -t devpts devpts /dev/pts
+          ::once:/usr/bin/jovision-wifi-probe
+          ttyAMA0::respawn:/bin/sh
+          ::ctrlaltdel:/sbin/reboot
+          SH
+          cat > "$D/general/overlay/usr/bin/jovision-wifi-probe" <<'SH'
+          #!/bin/sh
+          export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+          exec >/tmp/jovision-wifi.log 2>&1
+          echo 'Jovision GPIO and ATBM probe'
+          # Factory script uses 32-bit writes to these addresses.
+          busybox devmem 0x10260000 32 0x00 || exit 1
+          # Preserve unrelated GPIO direction bits.
+          dir=$(busybox devmem 0x11090400 32) || exit 1
+          busybox devmem 0x11090400 32 "$((dir | 1))" || exit 1
+          busybox devmem 0x11090004 32 0x00 || exit 1
+          sleep 2
+          modprobe atbm6132_wifi_usb
+          sleep 3
+          ip link
+          dmesg | tail -100
+          # No network credentials here. No unauthenticated remote shell.
+          SH
+          cat > "$D/general/overlay/usr/bin/jovision-isp-probe" <<'SH'
+          #!/bin/sh
+          # Run manually only AFTER console/network recovery is established.
+          # Explicit sensor avoids the abbreviated auto-detection sequence.
+          export SENSOR=sc450ai
+          echo 'Before ISP load:'
+          cat /proc/modules
+          /usr/bin/load_hisilicon -i -sensor sc450ai -sensor1 sc450ai
+          rc=$?
+          echo "ISP loader exit: $rc"
+          cat /proc/modules
+          dmesg | tail -120
+          exit "$rc"
+          SH
+          chmod 755 "$D/general/overlay/init" "$D/general/overlay/usr/bin/jovision-"* "$D/general/overlay/usr/share/openipc/customizer.sh"
+          # Apply device overlay like builder.sh; invoke build target only, NOT generic repack/install.
+          cp -a "$D/." openipc/
+          # Ensure BusyBox devmem exists in the chosen configuration.
+          P=openipc/general/package/busybox/busybox.config
+          if test ! -f "$P"; then P=$(find openipc -path '*/busybox/busybox.config' -print -quit); fi
+          test -f "$P"
+          sed -i '/^CONFIG_DEVMEM=/d; /^# CONFIG_DEVMEM is not set$/d' "$P"
+          printf '\nCONFIG_DEVMEM=y\n' >> "$P"
+          mkdir -p /tmp/builder-dl
+      - name: Compile once (no retries or releases)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd openipc
+          make BOARD="$BOARD" build
+      - name: Audit binaries and collect bring-up components
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p deliverables
+          I=openipc/output/images
+          test -s "$I/uImage"
+          test -s "$I/rootfs.squashfs"
+          cp "$I/uImage" deliverables/kernel.uImage
+          cp "$I/rootfs.squashfs" deliverables/rootfs.squashfs
+          unsquashfs -ll "$I/rootfs.squashfs" > deliverables/rootfs-files.txt
+          grep -q 'atbm6132_wifi_usb.ko' deliverables/rootfs-files.txt
+          grep -q 'open_isp.ko' deliverables/rootfs-files.txt
+          grep -q 'jovision-wifi-probe' deliverables/rootfs-files.txt
+          grep -q 'jovision-isp-probe' deliverables/rootfs-files.txt
+          unsquashfs -cat "$I/rootfs.squashfs" init > deliverables/init.actual
+          cmp deliverables/init.actual "devices/$BOARD/general/overlay/init"
+          unsquashfs -cat "$I/rootfs.squashfs" etc/inittab > deliverables/inittab.actual
+          cmp deliverables/inittab.actual "devices/$BOARD/general/overlay/etc/inittab"
+          unsquashfs -cat "$I/rootfs.squashfs" etc/fw_env.config > deliverables/fw_env.config.actual
+          cmp deliverables/fw_env.config.actual "devices/$BOARD/general/overlay/etc/fw_env.config"
+          K=$(find openipc/output/build -path '*/linux-*/.config' -print -quit)
+          test -s "$K"
+          cp "$K" deliverables/kernel.config
+          grep -q '^CONFIG_CMDLINE=""$' deliverables/kernel.config
+          grep -q '^CONFIG_CFG80211=y$' deliverables/kernel.config
+          git -C openipc rev-parse HEAD > deliverables/firmware-commit.txt
+          cp -a "devices/$BOARD" deliverables/device-profile
+          (cd deliverables && sha256sum kernel.uImage rootfs.squashfs > SHA256SUMS)
+          printf '%s\n' 'NOT a flashable image. FIT packaging and physical board checks still required.' > deliverables/READ-ME.txt
+      - name: Upload credential-free components
+        uses: actions/upload-artifact@v4
+        with:
+          name: jovision-cv610-bringup
+          path: deliverables/
+          if-no-files-found: error
+          retention-days: 7
