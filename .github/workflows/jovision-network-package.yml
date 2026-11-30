@@ -1,0 +1,235 @@
+name: Jovision CV610 SD packaging (no rebuild)
+'on':
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful V2 bring-up run ID (number from Actions run URL)
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - name: Install repackaging tools
+      run: sudo apt-get update && sudo apt-get install -y squashfs-tools dosfstools mtools
+    - name: Repackage verified V2 artifact
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        RUN_ID: ${{ inputs.run_id }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p work deliverables
+        cd work
+        gh run download "$RUN_ID" -n jovision-cv610-bringup -D .
+        sha256sum -c SHA256SUMS
+        echo 'af447797f757ecbd71173a0fa07d501e0c69b449c8f2a5e095cd25564ca7606e  kernel.uImage' | sha256sum -c -
+        echo 'c53439a8562721ae062a4ec409e97cb5b873ea25a56781179afed155effa2046  rootfs.squashfs' | sha256sum -c -
+        test -f AUDIT-PASSED
+        sudo unsquashfs -d fs rootfs.squashfs
+        sudo sed -i 's|^root:x:0:0:root:/root:.*|root:x:0:0:root:/root:/bin/sh|' fs/etc/passwd
+        # Keep the original V2 RAM overlay init and all upstream binaries.
+        sudo tee fs/usr/bin/jovision-start >/dev/null <<'JOVISION_EOF'
+        #!/bin/sh
+        export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+        export SENSOR=sc450ai
+        umask 077
+        mkdir -p /run /var/run /tmp /dev/pts /media/jovision
+        mount -t devpts devpts /dev/pts 2>/dev/null || true
+        hostname jovision-cv610
+        ip link set lo up
+        /etc/init.d/S01syslogd start
+        /etc/init.d/S02klogd start
+        /etc/init.d/S38mdev start
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+         mount -t vfat -o rw,umask=077 /dev/mmcblk0p1 /media/jovision && break
+         sleep 1
+        done
+        if ! grep -q ' /media/jovision ' /proc/mounts; then echo 'Config SD mount failed'; exit 1; fi
+        SD=/media/jovision
+        LOG=$SD/boot.log
+        exec >>"$LOG" 2>&1
+        echo "=== boot $(date) ==="
+        cat /proc/cmdline; cat /proc/mtd; cat /proc/meminfo
+        # Networking first, independent of video; never write U-Boot environment.
+        if [ ! -s "$SD/wpa_supplicant.conf" ] || [ ! -s "$SD/authorized_keys" ]; then
+         echo 'Missing local Wi-Fi config or SSH public key'; sync; exit 1
+        fi
+        mkdir -p /etc/dropbear /run/wpa_supplicant
+        cp "$SD/authorized_keys" /etc/dropbear/authorized_keys
+        chmod 600 /etc/dropbear/authorized_keys
+        cp "$SD/wpa_supplicant.conf" /run/wpa.conf
+        chmod 600 /run/wpa.conf
+        # Factory GPIO power sequence; preserve other direction bits.
+        busybox devmem 0x10260000 32 0x00 || { echo 'Wi-Fi mux write failed'; sync; exit 1; }
+        dir=$(busybox devmem 0x11090400 32) || exit 1
+        busybox devmem 0x11090400 32 "$((dir | 1))" || exit 1
+        busybox devmem 0x11090004 32 0x00 || exit 1
+        sleep 2
+        modprobe atbm6132_wifi_usb || echo 'Wi-Fi module load failed'
+        WLAN=
+        for i in $(seq 1 30); do
+         for d in /sys/class/net/wlan*; do [ -e "$d" ] && { WLAN=${d##*/}; break; }; done
+         [ -n "$WLAN" ] && break
+         sleep 1
+        done
+        if [ -z "$WLAN" ]; then echo 'No WLAN interface'; dmesg; sync; exit 1; fi
+        ip link set "$WLAN" up
+        # Key-only SSH: no password or blank-password logins.
+        /usr/sbin/dropbear -R -s -k -p 22 -K 60 || { echo 'SSH start failed'; sync; exit 1; }
+        wpa_supplicant -B -i "$WLAN" -D nl80211 -c /run/wpa.conf || { echo 'wpa_supplicant start failed'; sync; exit 1; }
+        # Local DHCP script avoids assumptions about upstream env and DNS setup.
+        cat >/run/jovision-dhcp <<'EOF'
+        #!/bin/sh
+        case "$1" in
+         bound|renew)
+          ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up
+          for r in $router; do ip route replace default via "$r" dev "$interface"; break; done
+          : >/etc/resolv.conf
+          for d in $dns; do echo "nameserver $d" >>/etc/resolv.conf; done
+          echo "$ip" >/media/jovision/ip.txt
+          sync
+          ;;
+        esac
+        EOF
+        chmod 755 /run/jovision-dhcp
+        udhcpc -b -i "$WLAN" -s /run/jovision-dhcp -p /run/udhcpc.pid
+        for i in $(seq 1 90); do
+         ip -4 addr show dev "$WLAN" | grep -q 'inet ' && break
+         sleep 1
+        done
+        ip addr; dmesg; sync
+        # No ISP until network is up; SSH remains available if the video stack fails.
+        if ! ip -4 addr show dev "$WLAN" | grep -q 'inet '; then echo 'DHCP pending; ISP not started'; sync; exit 1; fi
+        if [ -e "$SD/NO-ISP" ]; then echo 'ISP disabled by recovery marker'; sync; exit 0; fi
+        (
+         echo 'Starting full upstream ISP initialization (explicit SC450AI)'
+         /usr/bin/load_hisilicon -i -sensor0 sc450ai -sensor1 sc450ai
+         rc=$?; echo "ISP loader result $rc"; cat /proc/modules; dmesg; sync
+         if grep -q '^open_isp ' /proc/modules && grep -q '^open_sensor_i2c ' /proc/modules && grep -q '^open_vi ' /proc/modules; then
+           echo 'Starting Majestic with upstream defaults'
+           /etc/init.d/S95majestic start
+         else echo 'ISP module check failed; SSH remains available'; fi
+         sync
+        ) >>"$SD/isp.log" 2>&1 &
+        JOVISION_EOF
+        sudo tee fs/etc/inittab >/dev/null <<'JOVISION_EOF'
+        ::sysinit:/bin/mkdir -p /run /var/run /tmp /dev/pts
+        ::once:/usr/bin/jovision-start
+        ttyAMA0::respawn:/bin/sh
+        ::ctrlaltdel:/sbin/reboot
+        JOVISION_EOF
+        sudo chmod 755 fs/usr/bin/jovision-start
+        sudo mkdir -p fs/media/jovision fs/run fs/var/run fs/tmp
+        sudo sh -n fs/usr/bin/jovision-start
+        sudo mksquashfs fs rootfs.final -noappend -comp xz -b 131072 -processors 2
+        sudo unsquashfs -cat rootfs.final usr/bin/jovision-start > startup.actual
+        sudo cmp startup.actual fs/usr/bin/jovision-start
+        sudo unsquashfs -cat rootfs.final etc/inittab > inittab.actual
+        sudo cmp inittab.actual fs/etc/inittab
+        truncate -s 64M config.fat
+        mkfs.vfat -F 32 -n JOVISION config.fat
+        printf 'Jovision CV610 local configuration. Keep this card private.\n' > JOVISION-SD.txt
+        mcopy -i config.fat JOVISION-SD.txt ::JOVISION-SD.txt
+        cd ..
+        cat > pack.py <<'PYCODE'
+        import pathlib,struct,zlib,hashlib
+        P=pathlib.Path('work'); U=lambda x:struct.pack('>I',x); S=lambda x:x.encode()+b'\0'; pad=lambda x:x+b'\0'*(-len(x)%4)
+        def parse(b):
+         h=struct.unpack_from('>10I',b); assert h[0]==0xd00dfeed; p=h[2];s=h[3];stack=[];root=None
+         while p<h[1]:
+          t=struct.unpack_from('>I',b,p)[0];p+=4
+          if t==1:
+           e=b.index(0,p);n=[b[p:e].decode(),{},[]];p=(e+4)&~3
+           if stack:stack[-1][2].append(n)
+           else:root=n
+           stack.append(n)
+          elif t==2:stack.pop()
+          elif t==3:
+           l,o=struct.unpack_from('>II',b,p);p+=8;e=b.index(0,s+o);stack[-1][1][b[s+o:e].decode()]=b[p:p+l];p=(p+l+3)&~3
+          elif t==4:pass
+          elif t==9:break
+          else:raise ValueError(t)
+         return root
+        def build(root):
+         strings=bytearray(); offsets={}; st=bytearray()
+         def rec(n):
+          st.extend(U(1)+pad(S(n[0])))
+          for k,v in n[1].items():
+           if k not in offsets:offsets[k]=len(strings);strings.extend(S(k))
+           st.extend(U(3)+U(len(v))+U(offsets[k])+pad(v))
+          for c in n[2]:rec(c)
+          st.extend(U(2))
+         rec(root);st.extend(U(9));return struct.pack('>10I',0xd00dfeed,56+len(st)+len(strings),56,56+len(st),40,17,16,0,len(strings),len(st))+bytes(16)+st+strings
+        def get(n,path):
+         for name in path.strip('/').split('/'):
+          n=next(c for c in n[2] if c[0]==name)
+         return n
+
+        raw=(P/'kernel.uImage').read_bytes()
+        assert struct.unpack_from('>I',raw)[0]==0x27051956
+        size=struct.unpack_from('>I',raw,12)[0]; payload=raw[64:64+size]
+        assert len(payload)==size and zlib.crc32(payload)==struct.unpack_from('>I',raw,24)[0]
+        header=bytearray(raw[:64]); hcrc=struct.unpack_from('>I',header,4)[0]; header[4:8]=bytes(4); assert zlib.crc32(header)==hcrc
+        assert struct.unpack_from('<I',payload,36)[0]==0x016f2818
+        zsize=struct.unpack_from('<I',payload,44)[0]; dt=parse(payload[zsize:]); get(dt,'memory')[1]['reg']=U(0x40000000)+U(0x04000000)
+        for name,status in [('eMMC@0x10030000','disabled'),('SDIO@0x10030000','okay'),('SDIO1@0x10040000','disabled')]:
+         get(dt,'soc/amba/'+name)[1]['status']=S(status)
+        get(dt,'soc/amba/SDIO@0x10030000')[1]['max-frequency']=U(25000000)
+        get(dt,'usb20drd@0x10300000/dwc3@10300000')[1]['dr_mode']=S('host')
+        parts=get(dt,'soc/flash-memory-controller@10000000/spi_nor_controller/sfc@0/partitions'); parts[2]=[]
+        for name,off,length in [('boot',0,0x80000),('env',0x80000,0x40000),('kernel',0xc0000,0x250000),('rootfs',0x310000,0x560000),('rootfs_data',0x870000,0x700000),('hwconfig',0xf70000,0x10000),('license',0xf80000,0x10000),('config',0xf90000,0x70000)]:
+         parts[2].append([f'{name}@{off:x}',{'label':S(name),'reg':U(off)+U(length),'read-only':b''},[]])
+        args='mem=41M console=ttyAMA0,115200 earlycon=pl011,0x11040000 clk_ignore_unused root=/dev/mmcblk0p2 rootfstype=squashfs ro rootwait init=/init'
+        get(dt,'chosen')[1]['bootargs']=S(args); dtb=build(dt)
+        fit=['',{'description':S('Linux Kernel'),'#address-cells':U(1)},[
+         ['images',{},[['fdt-1',{'description':S('dtb'),'data':dtb,'type':S('flat_dt'),'arch':S('arm'),'compression':S('none'),'load':U(0x40000000)},[]],['linux_kernel',{'description':S('Linux'),'data':payload[:zsize],'type':S('kernel'),'arch':S('arm'),'os':S('Linux'),'compression':S('none'),'load':U(0x40018000),'entry':U(0x40018000)},[]]]],
+         ['configurations',{'default':S('config-1')},[['config-1',{'description':S('Linux'),'kernel':S('linux_kernel'),'fdt':S('fdt-1'),'loadables':S('linux_kernel')+S('fdt-1')},[]]]]]]
+        out=build(fit); assert parse(out)==fit and parse(dtb)==dt and len(out)<=0x250000
+        out+=b'\xff'*(-len(out)%512); (P/'kernel.fit').write_bytes(out)
+        # FAT32 partition first (Windows can configure it); raw SquashFS second. FIT in gap, at LBA 64.
+        fat=(P/'config.fat').read_bytes(); root=(P/'rootfs.final').read_bytes(); assert len(fat)==64*1024*1024 and len(root)<=16*1024*1024
+        fatstart=8192; fatcount=len(fat)//512; rootstart=fatstart+fatcount; rootcount=32768
+        assert 64+len(out)//512<fatstart
+        mbr=bytearray(512)
+        for i,(typ,start,count) in enumerate([(0x0c,fatstart,fatcount),(0x83,rootstart,rootcount)]):
+         mbr[446+i*16:462+i*16]=struct.pack('<B3sB3sII',0,b'\x00\x02\x00',typ,b'\xfe\xff\xff',start,count)
+        mbr[510:]=b'\x55\xaa'
+        D=pathlib.Path('deliverables'); D.mkdir(exist_ok=True)
+        with (D/'Jovision-CV610-SD.img').open('wb') as f:
+         f.truncate((rootstart+rootcount)*512); f.seek(0); f.write(mbr); f.seek(64*512); f.write(out); f.seek(fatstart*512); f.write(fat); f.seek(rootstart*512); f.write(root)
+        with (D/'Jovision-CV610-SD.img').open('rb') as f:
+         f.seek(64*512); assert f.read(len(out))==out
+         f.seek(rootstart*512); assert f.read(len(root))==root
+        (D/'UBOOT.txt').write_text('Boot once from SD; do NOT saveenv or erase flash.\nmmc rescan\nmmc read 0 0x41000000 0x40 0x%x\ncrc32 0x41000000 0x%x\nExpected CRC: %08X\nsetenv bootargs \'%s\'\nbootm 0x41000000\n'%(len(out)//512,len(out),zlib.crc32(out),args))
+        print((D/'UBOOT.txt').read_text())
+        PYCODE
+        python3 pack.py
+        cat > deliverables/Configure-Jovision.ps1 <<'PSCODE'
+        param([Parameter(Mandatory=$true)][string]$Drive)
+        $ErrorActionPreference='Stop'
+        $root=$Drive.TrimEnd('\')+'\'
+        if (!(Test-Path (Join-Path $root 'JOVISION-SD.txt'))) { throw 'Wrong drive: JOVISION-SD.txt not found' }
+        $ssid=Read-Host 'Wi-Fi SSID'
+        $secure=Read-Host 'Wi-Fi password' -AsSecureString
+        $ptr=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+        try { $pw=[Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr); $salt=[Text.Encoding]::UTF8.GetBytes($ssid); $k=New-Object Security.Cryptography.Rfc2898DeriveBytes($pw,$salt,4096); $hex=([BitConverter]::ToString($k.GetBytes(32))).Replace('-','').ToLower(); $sh=([BitConverter]::ToString($salt)).Replace('-','').ToLower(); $conf="ctrl_interface=/run/wpa_supplicant`nnetwork={`n    ssid=$sh`n    psk=$hex`n    key_mgmt=WPA-PSK`n}`n"; [IO.File]::WriteAllText((Join-Path $root 'wpa_supplicant.conf'),$conf,[Text.Encoding]::ASCII) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr); Remove-Variable pw -ErrorAction SilentlyContinue }
+        $key=Join-Path $env:USERPROFILE '.ssh\jovision_cv610'
+        if (!(Test-Path "$key.pub")) { New-Item -ItemType Directory -Force (Split-Path $key) | Out-Null; & ssh-keygen -t ed25519 -f $key; if ($LASTEXITCODE -ne 0) {throw 'ssh-keygen failed'} }
+        Copy-Item "$key.pub" (Join-Path $root 'authorized_keys') -Force
+        Write-Host "Configured. SSH command: ssh -i `"$key`" root@CAMERA_IP"
+        PSCODE
+        cp work/rootfs.final work/kernel.fit deliverables/
+        (cd deliverables && sha256sum *.img *.fit rootfs.final > SHA256SUMS)
+    - name: Upload SD boot package
+      uses: actions/upload-artifact@v4
+      with:
+        name: jovision-cv610-network-sd
+        path: deliverables/
+        if-no-files-found: error
+        retention-days: 7
